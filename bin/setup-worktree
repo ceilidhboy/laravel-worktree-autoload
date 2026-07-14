@@ -1,0 +1,335 @@
+#!/bin/bash
+# setup-worktree — set up a Laravel worktree after checking it out
+# Usage: setup-worktree [options] [<path>]
+
+set -euo pipefail
+
+# ---- Config ----
+FRONTEND="auto"
+DRY_RUN=false
+PACKAGE_MODE="auto"
+KEY_MODE="prompt"
+
+# ---- Helpers ----
+info()  { printf "  \e[32m✓\e[0m %s\n" "$1"; }
+warn()  { printf "  \e[33m⚠\e[0m %s\n" "$1"; }
+err()   { printf "  \e[31m✗\e[0m %s\n" "$1" >&2; }
+run() {
+    if $DRY_RUN; then
+        printf "  [dry-run] $\e[2m %s\e[0m\n" "$*"
+    else
+        "$@"
+    fi
+}
+
+show_help() {
+    cat >&1 <<'EOF'
+Usage: setup-worktree [options] [<path>]
+
+Sets up a Laravel worktree after checking it out.  If <path> is given,
+cds there first.  Otherwise uses the current directory.
+
+Package management (smart default):
+  Looks for an existing master or develop worktree to symlink vendor/
+  and node_modules/ from.  Falls back to a full install if none found.
+
+Worktree autoload:
+  If the laravel-worktree-autoload package is installed in the project,
+  runs php artisan worktree:init to ensure project_autoload.php exists.
+
+Options:
+  --full-install    Install packages directly (don't symlink from peer)
+  --no-packages     Skip all package handling entirely
+  --key             Auto-generate application key (no prompt)
+  --no-key          Skip application key generation entirely
+  --bun             Force bun install
+  --npm             Force npm install
+  --no-frontend     Skip frontend dependency install
+  --dry-run         Print what would be done without executing anything
+  --help, -h        Show this message
+EOF
+    exit 0
+}
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: setup-worktree [options] [<path>]
+
+Run 'setup-worktree --help' for full usage.
+EOF
+    exit 1
+}
+
+# ---- Argument parsing ----
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --full-install)  PACKAGE_MODE="full-install"; shift ;;
+        --no-packages)   PACKAGE_MODE="no-packages";  shift ;;
+        --key)           KEY_MODE="generate";          shift ;;
+        --no-key)        KEY_MODE="skip";              shift ;;
+        --bun)           FRONTEND="bun";              shift ;;
+        --npm)           FRONTEND="npm";              shift ;;
+        --no-frontend)   FRONTEND="none";             shift ;;
+        --dry-run)       DRY_RUN=true;                shift ;;
+        --help|-h)       show_help ;;
+        --)              shift; break ;;
+        -*)
+            err "Unknown option: $1"
+            usage
+            ;;
+        *)
+            if [ -z "${worktree_path:-}" ]; then
+                worktree_path="$1"
+            else
+                err "Unexpected argument: $1"
+                usage
+            fi
+            shift
+            ;;
+    esac
+done
+
+if [ -n "${worktree_path:-}" ]; then
+    worktree_path="${worktree_path/#\~/$HOME}"
+    cd "$worktree_path" || { err "Could not cd to '$worktree_path'"; exit 1; }
+fi
+
+WORKTREE_ROOT="$(pwd)"
+echo "Worktree root: $WORKTREE_ROOT"
+
+if [ ! -f "$WORKTREE_ROOT/composer.json" ]; then
+    echo ""
+    echo "⚠  This doesn't look like a Laravel project root (no composer.json)."
+    echo ""
+    exit 0
+fi
+
+# ---- Find bundle root (directory containing .bare/) ----
+BUNDLE_ROOT=""
+target="$WORKTREE_ROOT"
+while [ "$target" != "/" ]; do
+    if [ -d "$target/.bare" ]; then
+        BUNDLE_ROOT="$target"
+        break
+    fi
+    target="$(dirname "$target")"
+done
+
+if [ -z "$BUNDLE_ROOT" ]; then
+    err "Could not find a .bare directory in any parent."
+    exit 1
+fi
+
+echo "Bundle root: $BUNDLE_ROOT"
+echo ""
+
+# ---- Bootstrap: .git at bundle root ----
+if [ ! -f "$BUNDLE_ROOT/.git" ]; then
+    echo 'gitdir: .bare' > "$BUNDLE_ROOT/.git"
+    info "Created .git at bundle root"
+fi
+
+# ---- 1. Share .env across worktrees ----
+if [ -f "$BUNDLE_ROOT/.env" ] && [ ! -e "$WORKTREE_ROOT/.env" ]; then
+    run ln -s "$(realpath --relative-to="$WORKTREE_ROOT" "$BUNDLE_ROOT/.env")" "$WORKTREE_ROOT/.env"
+    info "Symlinked .env"
+
+elif [ -f "$WORKTREE_ROOT/.env" ] && [ ! -f "$BUNDLE_ROOT/.env" ]; then
+    run mv "$WORKTREE_ROOT/.env" "$BUNDLE_ROOT/.env"
+    run ln -s "$(realpath --relative-to="$WORKTREE_ROOT" "$BUNDLE_ROOT/.env")" "$WORKTREE_ROOT/.env"
+    info "Adopted worktree .env as shared bundle source"
+
+elif [ ! -f "$BUNDLE_ROOT/.env" ] && [ ! -f "$WORKTREE_ROOT/.env" ]; then
+    env_src=""
+    [ -f "$BUNDLE_ROOT/.env.example" ] && env_src="$BUNDLE_ROOT/.env.example"
+    [ -z "$env_src" ] && [ -f "$WORKTREE_ROOT/.env.example" ] && env_src="$WORKTREE_ROOT/.env.example"
+
+    if [ -n "$env_src" ]; then
+        run cp "$env_src" "$BUNDLE_ROOT/.env"
+        run ln -s "$(realpath --relative-to="$WORKTREE_ROOT" "$BUNDLE_ROOT/.env")" "$WORKTREE_ROOT/.env"
+        info "Created .env from $(basename "$env_src"), symlinked"
+        echo "    Review and edit $BUNDLE_ROOT/.env with your secrets"
+    else
+        echo ""
+        echo "ℹ  No .env or .env.example found."
+        exit 0
+    fi
+fi
+
+# ---- 2. Symlink .mcp.json ----
+MCP_MASTER="$HOME/.local/bin/.mcp.json"
+
+if [ ! -e "$WORKTREE_ROOT/.mcp.json" ]; then
+    if [ -f "$BUNDLE_ROOT/.mcp.json" ]; then
+        run ln -s "$(realpath --relative-to="$WORKTREE_ROOT" "$BUNDLE_ROOT/.mcp.json")" "$WORKTREE_ROOT/.mcp.json"
+        info "Symlinked .mcp.json → $BUNDLE_ROOT/.mcp.json"
+    elif [ -f "$MCP_MASTER" ]; then
+        run ln -s "$MCP_MASTER" "$WORKTREE_ROOT/.mcp.json"
+        info "Symlinked .mcp.json → $HOME/.local/bin/.mcp.json"
+    else
+        warn "No .mcp.json found at bundle root or master copy"
+    fi
+else
+    warn ".mcp.json already exists in worktree — skipping"
+fi
+
+# ---- 3. Package handling ----
+echo ""
+
+do_full_install() {
+    if [ -f "$WORKTREE_ROOT/composer.json" ]; then
+        echo ""
+        echo "--- composer install ---"
+        run composer install
+        info "composer install completed"
+    else
+        warn "No composer.json found, skipping composer install"
+    fi
+
+    echo ""
+    echo "--- Frontend dependencies ---"
+
+    install_frontend() {
+        local manager="$1"
+        local lockfile="$2"
+        local install_cmd="$3"
+        if [ -f "$WORKTREE_ROOT/$lockfile" ] || [ "$FRONTEND" = "$manager" ]; then
+            echo "Detected $manager ($lockfile) — running $install_cmd"
+            run $install_cmd
+            info "$install_cmd completed"
+            return 0
+        fi
+        return 1
+    }
+
+    case "$FRONTEND" in
+        auto)
+            install_frontend "bun"  "bun.lock"      "bun install --frozen-lockfile"  ||
+            install_frontend "bun"  "bun.lockb"     "bun install --frozen-lockfile"  ||
+            install_frontend "npm"  "package-lock.json" "npm ci" ||
+            install_frontend "yarn" "yarn.lock"      "yarn install --frozen-lockfile" ||
+            install_frontend "pnpm" "pnpm-lock.yaml" "pnpm install --frozen-lockfile" ||
+                { [ -f "$WORKTREE_ROOT/package.json" ] && \
+                  warn "package.json found but no lockfile — skipping"; } || true
+            ;;
+        bun)   run bun install --frozen-lockfile; info "bun install completed" ;;
+        npm)   run npm ci; info "npm ci completed" ;;
+        none)  echo "Skipping frontend install (--no-frontend)" ;;
+    esac
+}
+
+case "$PACKAGE_MODE" in
+    no-packages)
+        echo "--- Skipping all package handling (--no-packages) ---"
+        ;;
+
+    full-install)
+        echo "--- Full install mode (--full-install) ---"
+        do_full_install
+        ;;
+
+    auto)
+        PACKAGE_SOURCE=""
+        PACKAGE_SOURCE_FALLBACK=""
+        for candidate in "master" "develop"; do
+            candidate_dir="$BUNDLE_ROOT/$candidate"
+            if [ -f "$candidate_dir/vendor/autoload.php" ]; then
+                if [ ! -L "$candidate_dir/vendor" ]; then
+                    PACKAGE_SOURCE="$candidate_dir"
+                    echo "Found package source: $PACKAGE_SOURCE (real packages)"
+                    break
+                else
+                    [ -z "$PACKAGE_SOURCE_FALLBACK" ] && PACKAGE_SOURCE_FALLBACK="$candidate_dir"
+                fi
+            fi
+        done
+
+        if [ -z "$PACKAGE_SOURCE" ] && [ -n "$PACKAGE_SOURCE_FALLBACK" ]; then
+            PACKAGE_SOURCE="$PACKAGE_SOURCE_FALLBACK"
+            echo "Found package source: $PACKAGE_SOURCE (via symlink)"
+        fi
+
+        if [ -n "$PACKAGE_SOURCE" ]; then
+            echo "--- Symlinking packages from $(basename "$PACKAGE_SOURCE") ---"
+
+            if [ -e "$WORKTREE_ROOT/vendor" ]; then
+                warn "vendor already exists — skipping symlink"
+            else
+                run ln -s "$(realpath --relative-to="$WORKTREE_ROOT" "$PACKAGE_SOURCE/vendor")" "$WORKTREE_ROOT/vendor"
+                info "Symlinked vendor → $PACKAGE_SOURCE/vendor"
+            fi
+
+            if [ -d "$PACKAGE_SOURCE/node_modules" ]; then
+                if [ -e "$WORKTREE_ROOT/node_modules" ]; then
+                    warn "node_modules already exists — skipping symlink"
+                else
+                    run ln -s "$(realpath --relative-to="$WORKTREE_ROOT" "$PACKAGE_SOURCE/node_modules")" "$WORKTREE_ROOT/node_modules"
+                    info "Symlinked node_modules → $PACKAGE_SOURCE/node_modules"
+                fi
+            else
+                warn "node_modules not found in source — skipping symlink"
+            fi
+        else
+            echo "--- No package source found — performing full install ---"
+            do_full_install
+        fi
+        ;;
+esac
+
+# ---- 4. Worktree autoload bootstrap ----
+if [ -f "$WORKTREE_ROOT/artisan" ]; then
+    echo ""
+    echo "--- Worktree autoload bootstrap ---"
+
+    if php artisan list worktree:init >/dev/null 2>&1; then
+        run php artisan worktree:init
+        info "worktree:init completed"
+    else
+        warn "Package 'ceilidhboy/laravel-worktree-autoload' is not installed."
+        warn "Install it in your master worktree for proper autoload support:"
+        warn ""
+        warn "  composer require --dev ceilidhboy/laravel-worktree-autoload"
+        warn "  php artisan worktree:init"
+        warn "  git add -A && git commit -m 'Add worktree autoload support'"
+    fi
+fi
+
+# ---- 5. php artisan storage:link ----
+if [ -f "$WORKTREE_ROOT/artisan" ]; then
+    echo ""
+    echo "--- php artisan storage:link ---"
+    run php artisan storage:link
+    info "storage:link completed"
+else
+    warn "No artisan found, skipping storage:link"
+fi
+
+# ---- 6. php artisan key:generate ----
+if [ "$KEY_MODE" != "skip" ] && [ -f "$WORKTREE_ROOT/artisan" ]; then
+    echo ""
+    echo "--- Application key ---"
+
+    current_key=$(grep '^APP_KEY=' "$WORKTREE_ROOT/.env" 2>/dev/null || true)
+    if [ -n "$current_key" ] && [ "$current_key" != 'APP_KEY=' ]; then
+        info "APP_KEY already set — skipping key generation"
+    elif [ "$KEY_MODE" = "generate" ]; then
+        run php artisan key:generate
+        info "Application key generated"
+    elif [ "$KEY_MODE" = "prompt" ]; then
+        printf "  Would you like to generate an application key? [Y/n]: "
+        if ! read -r answer < /dev/tty 2>/dev/null; then
+            warn "Not a terminal — skipping key generation prompt"
+        else
+            case "${answer:-Y}" in
+                [Nn]*) warn "Skipping key generation" ;;
+                *)     run php artisan key:generate; info "Application key generated" ;;
+            esac
+        fi
+    fi
+fi
+
+# ---- Done ----
+echo ""
+echo "============================================"
+echo "  Worktree setup complete!"
+echo "============================================"

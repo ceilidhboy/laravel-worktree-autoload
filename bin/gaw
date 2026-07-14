@@ -1,0 +1,186 @@
+#!/bin/bash
+# gaw — git add worktree wrapper
+# Usage: gaw [options] <path> [<branch>]
+#
+# Creates a new git worktree, then runs setup-worktree from it.
+
+set -euo pipefail
+
+# Find setup-worktree relative to this script's real location
+GAW_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+
+# ---- Init helper ----
+do_init() {
+    local init_path=""
+    local parsed=false
+
+    for arg in "$@"; do
+        if [ "$arg" = "--init" ] && ! $parsed; then
+            parsed=true
+            continue
+        fi
+        if [ -z "$init_path" ]; then
+            init_path="$arg"
+        fi
+    done
+
+    init_path="${init_path:-$PWD}"
+    init_path="${init_path/#\~/$HOME}"
+
+    mkdir -p "$init_path"
+    cd "$init_path"
+
+    echo "Initialising at: $init_path"
+    echo ""
+
+    if [ ! -d ".bare" ]; then
+        echo "⚠  No .bare/ directory found."
+        echo ""
+        echo "First, clone the bare repo from GitHub:"
+        echo "  git clone --bare git@github.com:Socially-Free/<repo>.git .bare"
+        echo ""
+        echo "Then run gaw --init again."
+        exit 1
+    fi
+
+    echo "  ✓ .bare/ found"
+
+    if [ -e ".git" ]; then
+        echo "  ✓ .git pointer already exists"
+    else
+        echo 'gitdir: .bare' > .git
+        echo "  ✓ Created .git pointer → .bare"
+    fi
+
+    echo ""
+    echo "Ready. You can now create worktrees:"
+    echo "  gaw develop"
+    echo "  gaw feat/my-feature"
+    echo ""
+
+    echo "─────────────────── Recommended ───────────────────"
+    echo ""
+    echo "Before creating child worktrees, install the"
+    echo "laravel-worktree-autoload package into your"
+    echo "master worktree and run its init command:"
+    echo ""
+    echo "  cd $init_path/master"
+    echo "  composer require --dev ceilidhboy/laravel-worktree-autoload"
+    echo "  php artisan worktree:init"
+    echo "  git add -A && git commit -m 'Add worktree autoload support'"
+    echo "  git push"
+    echo ""
+    echo "This allows child worktrees to use symlinked vendor"
+    echo "directories with correct autoloading."
+    echo ""
+    exit 0
+}
+
+show_help() {
+    cat >&1 <<'EOF'
+Usage: gaw [options] <path> [<branch>]
+
+Creates a new git worktree and runs setup-worktree on it.
+All unrecognised arguments are passed through to 'git worktree add'.
+
+Options:
+  --init [<path>]           Ensure .git pointer exists at <path>
+  --full-install            Install packages directly (passes through)
+  --no-packages             Skip all package handling (passes through)
+  --key                     Auto-generate app key (passes through)
+  --no-key                  Skip app key generation (passes through)
+  --help, -h                Show this help message
+
+Examples:
+  gaw --init                      # ensure .git pointer in current dir
+  gaw --init ~/projects/my-app    # ensure .git pointer at a specific path
+  gaw feat/new-feature            # worktree + branch from path name
+  gaw develop                     # create develop worktree from HEAD
+  gaw --detach feat/experiment    # detached worktree
+EOF
+    exit 0
+}
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: gaw [options] <path> [<branch>]
+
+Run 'gaw --help' for full usage.
+EOF
+    exit 1
+}
+
+for arg in "$@"; do
+    if [ "$arg" = "--init" ]; then
+        do_init "$@"
+        exit $?
+    fi
+done
+
+# ---- Separate setup-worktree flags from git worktree add flags ----
+setup_flags=()
+git_args=()
+path=""
+skip_next=false
+after_double_dash=false
+
+for arg in "$@"; do
+    if $skip_next; then
+        git_args+=("$arg")
+        skip_next=false
+        continue
+    fi
+    if $after_double_dash; then
+        git_args+=("$arg")
+        continue
+    fi
+    case "$arg" in
+        --full-install|--no-packages|--key|--no-key)
+            setup_flags+=("$arg")
+            ;;
+        --help|-h)
+            show_help
+            ;;
+        -b|-B|--branch|--reason)
+            git_args+=("$arg")
+            skip_next=true
+            ;;
+        --)
+            git_args+=("$arg")
+            after_double_dash=true
+            ;;
+        -*)
+            git_args+=("$arg")
+            ;;
+        *)
+            if [ -z "$path" ]; then
+                path="$arg"
+            fi
+            git_args+=("$arg")
+            ;;
+    esac
+done
+
+if [ -z "$path" ]; then
+    echo "Error: no path specified." >&2
+    usage
+fi
+
+path="${path/#\~/$HOME}"
+
+# ---- Create the worktree ----
+if [ ${#git_args[@]} -eq 1 ]; then
+    branch="${git_args[0]}"
+    if git rev-parse --verify "$branch" >/dev/null 2>&1; then
+        git worktree add "$branch" "$branch"
+    elif git rev-parse --verify "origin/$branch" >/dev/null 2>&1; then
+        git worktree add -b "$branch" "$branch" "origin/$branch"
+    else
+        git worktree add -b "$branch" "$branch"
+    fi
+else
+    git worktree add "${git_args[@]}"
+fi
+
+# ---- Run setup-worktree (same directory as this script) ----
+exec "$GAW_DIR/setup-worktree" "${setup_flags[@]}" "$path"
