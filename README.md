@@ -30,19 +30,24 @@ This patches:
 - `phpunit.xml` — bootstrap path
 - `.gitignore` — ignores `project_autoload.php`
 
-### 2. The bash scripts (bin/)
+### 2. The bash scripts (optional, separate repo)
 
-`gaw` and `setup-worktree` automate worktree creation and setup. They ship with the
-package — Composer installs them into `vendor/bin/`.
+`gaw` and `setup-worktree` automate worktree creation and setup. They do **not** ship
+with this package — the single canonical copy lives in the
+[ceilidhboy/tool-scripts](https://github.com/ceilidhboy/tool-scripts) repository,
+symlinked into `~/.local/bin/` via its `install.sh`:
 
 ```bash
-# Install the package (includes the scripts)
-composer require --dev ceilidhboy/laravel-worktree-autoload
+git clone git@github.com:ceilidhboy/tool-scripts.git
+cd tool-scripts && ./install.sh
 
-# The scripts are now available:
-./vendor/bin/gaw feat/new-thing
-./vendor/bin/setup-worktree feat/new-thing
+# gaw + setup-worktree are now on your PATH:
+gaw feat/new-thing
+setup-worktree feat/new-thing
 ```
+
+Keeping the scripts out of this package means exactly one copy exists — no drift
+between what the package ships and what `tool-scripts` has.
 
 ## The `project_autoload.php` wrapper
 
@@ -65,14 +70,14 @@ php artisan worktree:init
 git add -A && git commit -m 'worktree autoload support'
 
 # 2. Create worktrees (now with correct autoloading)
-./vendor/bin/gaw feat/new-feature
+gaw feat/new-feature
 cd feat/new-feature
 php artisan worktree:init    # creates project_autoload.php
 vendor/bin/pest              # ✅ tests use correct paths
 
 # Or automate with setup-worktree:
 cd /path/to/bundle-root
-./vendor/bin/gaw feat/new-feature
+gaw feat/new-feature
 # setup-worktree runs php artisan worktree:init automatically
 ```
 

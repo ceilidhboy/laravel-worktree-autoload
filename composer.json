@@ -18,10 +18,6 @@
             "Ceilidhboy\\WorktreeAutoload\\": "src/"
         }
     },
-    "bin": [
-        "bin/gaw",
-        "bin/setup-worktree"
-    ],
     "extra": {
         "laravel": {
             "providers": [
