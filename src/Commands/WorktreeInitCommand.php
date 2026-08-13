@@ -14,6 +14,9 @@ class WorktreeInitCommand extends Command
 
     protected $description = 'Bootstrap the project for symlinked-vendor worktree support';
 
+    /** Patches that could not be applied, surfaced in the summary (fail fast). */
+    protected array $skips = [];
+
     /**
      * All patching operations are idempotent — they check whether the
      * change has already been applied before modifying anything.
@@ -47,6 +50,15 @@ class WorktreeInitCommand extends Command
 
         $this->publishProjectAutoload($filesystem);
 
+        // Fail fast: never let a silently-skipped patch read as success.
+        foreach ($this->skips as $skip) {
+            $this->components->warn("Skipped patch: {$skip}");
+        }
+
+        if ($this->skips !== []) {
+            $this->components->warn('The bootstrap may be incomplete — review the skipped patches above.');
+        }
+
         if ($patched > 0) {
             $this->components->info("Made {$patched} change(s). project_autoload.php is up to date.");
         } else {
@@ -72,7 +84,10 @@ class WorktreeInitCommand extends Command
             return false;
         }
 
-        $search = "require __DIR__ . '/../vendor/autoload.php';";
+        // Laravel emits the autoload require line with or without spaces around
+        // the concatenation dots depending on version (e.g. Laravel 13 omits
+        // them); match both so the patch never silently fails to apply.
+        $search = "~require __DIR__\s*\.\s*'/\/\.\.\/vendor\/autoload\.php';~";
         $replace = <<<'PHP'
 $projectAutoload = __DIR__ . '/../project_autoload.php';
 $autoload = file_exists($projectAutoload)
@@ -81,13 +96,14 @@ $autoload = file_exists($projectAutoload)
 $loader = require $autoload;
 PHP;
 
-        if (!str_contains($content, $search)) {
+        if (!preg_match($search, $content)) {
+            $this->skips[] = 'public/index.php (expected autoload require line not found)';
             $this->components->warn('public/index.php: expected line not found — skipping');
 
             return false;
         }
 
-        $filesystem->put($path, str_replace($search, $replace, $content));
+        $filesystem->put($path, preg_replace_callback($search, fn () => $replace, $content, 1));
         $this->components->info('Patched public/index.php');
 
         return true;
@@ -109,7 +125,8 @@ PHP;
             return false;
         }
 
-        $search = "require __DIR__.'/vendor/autoload.php';";
+        // Match both spaced and unspaced variants, as with public/index.php.
+        $search = "~require __DIR__\s*\.\s*'/vendor\/autoload\.php';~";
         $replace = <<<'PHP'
 $projectAutoload = __DIR__.'/project_autoload.php';
 $autoload = file_exists($projectAutoload)
@@ -118,13 +135,14 @@ $autoload = file_exists($projectAutoload)
 $loader = require $autoload;
 PHP;
 
-        if (!str_contains($content, $search)) {
+        if (!preg_match($search, $content)) {
+            $this->skips[] = 'artisan (expected autoload require line not found)';
             $this->components->warn('artisan: expected line not found — skipping');
 
             return false;
         }
 
-        $filesystem->put($path, str_replace($search, $replace, $content));
+        $filesystem->put($path, preg_replace_callback($search, fn () => $replace, $content, 1));
         $this->components->info('Patched artisan');
 
         return true;
