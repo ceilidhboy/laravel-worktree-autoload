@@ -32,29 +32,37 @@ $realVendorDir = realpath($projectRoot . '/vendor');
 // Discover the base path the autoload files were generated with.
 // App\ always maps to $baseDir . '/app' in the generated files, so
 // dirname() of the first App\ directory gives us the generated base.
+// Composer emits unnormalised paths (…/vendor/composer/../../app), so
+// resolve before comparing or remapping.
 $prefixes = $loader->getPrefixesPsr4();
 $appDirs = $prefixes['App\\'] ?? [];
 if (empty($appDirs)) {
     return $loader; // Can't determine generated base, bail
 }
 
-$generatedBase = dirname($appDirs[0]);
+$generatedBase = realpath(dirname($appDirs[0])) ?: dirname($appDirs[0]);
 
 // Fix PSR-4 prefixes
 foreach ($prefixes as $namespace => $dirs) {
     $fixed = [];
     foreach ($dirs as $dir) {
+        // Classify against the resolved path: unnormalised dirs like
+        // '…/vendor/composer/../../app' would otherwise look like vendor
+        // paths and never be remapped.
+        $realDir = realpath($dir) ?: $dir;
+
         // Vendor path — leave it (always correct through the symlink)
-        if (str_starts_with($dir, $realVendorDir . '/')) {
+        if (str_starts_with($realDir, $realVendorDir . '/')) {
             $fixed[] = $dir;
         }
         // Already matches this worktree — leave it
-        elseif (str_starts_with($dir, $projectRoot . '/')) {
+        elseif (str_starts_with($realDir, $projectRoot . '/')) {
             $fixed[] = $dir;
         }
-        // Stale project path — replace generated base with CWD
-        elseif (str_starts_with($dir, $generatedBase)) {
-            $fixed[] = str_replace($generatedBase, $projectRoot, $dir);
+        // Stale project path — remap the resolved path to this worktree
+        // (never rewrite the raw string: it may traverse the vendor symlink)
+        elseif ($realDir === $generatedBase || str_starts_with($realDir, $generatedBase . '/')) {
+            $fixed[] = $projectRoot . substr($realDir, strlen($generatedBase));
         }
         // Unknown — leave as-is (shouldn't happen)
         else {
@@ -69,14 +77,18 @@ $classMap = $loader->getClassMap();
 if (!empty($classMap)) {
     $fixedMap = [];
     foreach ($classMap as $class => $path) {
-        if (str_starts_with($path, $realVendorDir . '/')) {
-            $fixedMap[$class] = $path;            // Keep vendor paths
-        } elseif (str_starts_with($path, $projectRoot . '/')) {
+        // Classmap paths are written via $vendorDir ('…/vendor/composer/../app/…')
+        // and would misclassify as vendor paths — resolve them first.
+        $realPath = realpath($path) ?: $path;
+
+        if (str_starts_with($realPath, $realVendorDir . '/')) {
+            $fixedMap[$class] = $path;             // Vendor path — keep
+        } elseif (str_starts_with($realPath, $projectRoot . '/')) {
             $fixedMap[$class] = $path;             // Already correct
-        } elseif (str_starts_with($path, $generatedBase)) {
-            $fixedMap[$class] = str_replace($generatedBase, $projectRoot, $path);
+        } elseif ($realPath === $generatedBase || str_starts_with($realPath, $generatedBase . '/')) {
+            $fixedMap[$class] = $projectRoot . substr($realPath, strlen($generatedBase));
         } else {
-            $fixedMap[$class] = $path;             // Unknown, leave as-is
+            $fixedMap[$class] = $path;             // Unknown — leave as-is
         }
     }
 
