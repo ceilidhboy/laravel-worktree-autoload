@@ -87,7 +87,8 @@ class WorktreeInitCommand extends Command
         // Laravel emits the autoload require line with or without spaces around
         // the concatenation dots depending on version (e.g. Laravel 13 omits
         // them); match both so the patch never silently fails to apply.
-        $search = "~require __DIR__\s*\.\s*'/\/\.\.\/vendor\/autoload\.php';~";
+        // (The ~ delimiter means / needs no escaping.)
+        $search = "~require __DIR__\s*\.\s*'\/\.\.\/vendor\/autoload\.php';~";
         $replace = <<<'PHP'
 $projectAutoload = __DIR__ . '/../project_autoload.php';
 $autoload = file_exists($projectAutoload)
